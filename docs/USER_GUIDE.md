@@ -111,7 +111,8 @@ dismisses the selected row.
 ### Panels
 
 - **Main stream** — the primary merged, colorized log view. Click a panel's
-  header to collapse/expand it.
+  header to collapse/expand it. Drag across text to select it and press
+  `Ctrl+C` to copy; the view pauses while you do.
 - **Search** (`/`) — searches everything currently buffered. Double-click a
   result to pause and jump to that point in the main stream.
 - **Monitor** (stream mode) — lines matching your monitor patterns are copied
@@ -134,7 +135,7 @@ a bright `⏸ PAUSED` bar so it's hard to miss, and shows how many lines have
 buffered up behind it. Press `Space`, or scroll back to the bottom, to resume
 — buffered lines get delivered in order, nothing is dropped (up to a 500-line
 cap on the resume flush; the full session buffer itself holds up to 20,000
-lines regardless).
+lines regardless; a dump keeps everything it fetched).
 
 Opening the filter/highlight/monitor editor (`F`/`H`/`M`) also pauses the
 main view while it's open, and automatically resumes when you close it
@@ -217,6 +218,10 @@ contain a literal comma: `"GET /api, POST /api"`.
 Each category (filters/highlights/monitors) has its own case-sensitivity
 toggle ("Ignore case" in the wizard).
 
+Filters set before launch discard matching lines as they arrive. Filters you
+add while running (`F`) only hide lines, from every panel, search and saved
+files, so removing one brings its lines back.
+
 ## Saved patterns vs. saved configs
 
 These are two different, complementary things:
@@ -248,9 +253,8 @@ that pod's deployment to the live stream. `R` deletes the pod (Kubernetes
 recreates it via the deployment); `Shift+R` triggers a full rollout restart
 of its deployment. Both ask for confirmation first.
 
-Note: the health poller tracks a fixed list of pod names captured when the
-session starts. If a pod is deleted and replaced (new pod name), the
-replacement isn't automatically picked up until you restart the session.
+The health check follows the same pods as the live stream, including
+replacements (see below).
 
 ## Stream mode vs. dump mode
 
@@ -271,6 +275,9 @@ replacement isn't automatically picked up until you restart the session.
   seconds, or at 3000 buffered lines — after either limit it displays what
   it has rather than waiting indefinitely). Ongoing live lines after that
   catch-up aren't affected.
+  Pods that are replaced or added while you watch (a rollout, a scale-up, an
+  eviction) are picked up automatically: kube-orb checks every 10 seconds, and
+  as soon as a stream fails, and shows a new pod's logs from its first line.
 - **Dump** (`--dump`) — fetches existing logs once per pod (bounded by
   `--tail` and/or `--since`) and exits. No live follow, no monitor panel, no
   health polling. Useful for scripting or a quick one-off look.

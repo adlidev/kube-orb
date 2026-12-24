@@ -15,6 +15,8 @@ class _FakeProcess:
 
     def __init__(self) -> None:
         self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.stderr.feed_eof()
         self.stdout.feed_eof()
 
     async def wait(self) -> int:
@@ -29,6 +31,8 @@ class _FeedProcess:
 
     def __init__(self, lines: list[bytes]) -> None:
         self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.stderr.feed_eof()
         for line in lines:
             self.stdout.feed_data(line)
         self.stdout.feed_eof()

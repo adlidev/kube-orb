@@ -5,7 +5,7 @@ All data passed between layers is typed via these dataclasses.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 
 
@@ -55,7 +55,7 @@ class PodStatus:
 class LogLine:
     pod_name: str
     content: str             # raw log text
-    received_at: datetime = field(default_factory=datetime.now)
+    received_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     # The real per-line timestamp Kubernetes attaches (from kubectl
     # --timestamps=true), parsed and stripped back out of `content`. None
     # when unavailable (dump mode doesn't request it) or unparseable.
