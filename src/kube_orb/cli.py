@@ -6,7 +6,9 @@ launches directly. Otherwise (or with --wizard), the interactive wizard runs.
 """
 from __future__ import annotations
 
+import subprocess
 import sys
+from typing import NoReturn
 
 import click
 
@@ -79,7 +81,10 @@ def main(
     """
     from . import kubectl as k
     from .config import (
+        ConfigFileError,
+        PatternError,
         add_to_saved_strings,
+        compile_patterns,
         load_session_config,
         parse_string_input,
         save_session_config,
@@ -87,7 +92,10 @@ def main(
 
     # ── Resolve namespace ────────────────────────────────────────────────────
     if namespace is None:
-        namespace = k.get_current_namespace()
+        try:
+            namespace = k.get_current_namespace()
+        except (OSError, subprocess.CalledProcessError) as exc:
+            _fail(f"Could not read the current namespace: {k.describe_error(exc)}")
 
     # ── Decide: wizard or direct launch ─────────────────────────────────────
     needs_wizard = wizard or (not pods and not all_pods and not config_name)
@@ -98,7 +106,10 @@ def main(
     # ── Load saved config (pre-fill) ─────────────────────────────────────────
     session: SessionConfig | None = None
     if config_name:
-        session = load_session_config(namespace, config_name)
+        try:
+            session = load_session_config(namespace, config_name)
+        except ConfigFileError as exc:
+            _fail(str(exc))
         if session is None:
             click.echo(f"No saved config '{config_name}' found for namespace '{namespace}'.",
                        err=True)
@@ -112,7 +123,10 @@ def main(
     if pods:
         session.deployments = list(pods)
     elif all_pods:
-        session.deployments = [d.name for d in k.get_deployments(namespace)]
+        try:
+            session.deployments = [d.name for d in k.get_deployments(namespace)]
+        except (OSError, subprocess.CalledProcessError) as exc:
+            _fail(f"Could not list deployments: {k.describe_error(exc)}")
 
     session.mode = LogMode(mode)
     if tail is not None:
@@ -141,6 +155,11 @@ def main(
         click.echo("No deployments specified. Use --pod NAME or --all-pods.", err=True)
         sys.exit(1)
 
+    try:
+        compile_patterns(session.filters + session.highlights + session.monitors)
+    except PatternError as exc:
+        _fail(str(exc))
+
     # ── Optionally save config ────────────────────────────────────────────────
     if save_config:
         session.name = save_config
@@ -149,6 +168,11 @@ def main(
 
     # ── Launch viewer ─────────────────────────────────────────────────────────
     _run_viewer(session)
+
+
+def _fail(message: str) -> NoReturn:
+    click.echo(message, err=True)
+    sys.exit(1)
 
 
 def _run_wizard(namespace: str) -> None:

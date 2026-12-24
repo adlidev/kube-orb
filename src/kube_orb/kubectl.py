@@ -12,7 +12,7 @@ import json
 import re
 import subprocess
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .models import Deployment, LogLine, Pod, PodStatus
 
@@ -28,6 +28,16 @@ def _run(args: list[str], check: bool = True) -> str:
         check=check,
     )
     return result.stdout.strip()
+
+
+def describe_error(exc: BaseException) -> str:
+    """A one-line reason to show the user for a failed `kubectl` call."""
+    if isinstance(exc, FileNotFoundError):
+        return "the `kubectl` command was not found on your PATH"
+    if isinstance(exc, subprocess.CalledProcessError):
+        detail = (exc.stderr or "").strip()
+        return detail.splitlines()[-1] if detail else f"`kubectl` exited with status {exc.returncode}"
+    return str(exc) or type(exc).__name__
 
 
 def _run_json(args: list[str]) -> dict | list:
@@ -247,11 +257,42 @@ def get_pod_statuses(namespace: str, pod_names: list[str]) -> list[PodStatus]:
 
 # ─── Log streaming ────────────────────────────────────────────────────────────
 
+class LogStreamError(RuntimeError):
+    """The log command failed. `lines` is what it returned before failing."""
+
+    def __init__(self, reason: str, lines: list[LogLine] | None = None) -> None:
+        super().__init__(reason)
+        self.lines = lines or []
+
+
+def _failure_reason(stderr: bytes, returncode: int) -> str:
+    text = " ".join(stderr.decode(errors="replace").splitlines()[-3:]).strip()
+    return text or f"`kubectl logs` exited with status {returncode}"
+
+
+async def _iter_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
+    """
+    Yield newline-terminated lines of any length. StreamReader.readline()
+    raises once a line passes its 64 KB limit, which one large JSON log
+    entry is enough to do.
+    """
+    pending = bytearray()
+    while chunk := await stream.read(65536):
+        first, *rest = chunk.split(b"\n")
+        pending += first
+        for part in rest:
+            yield bytes(pending)
+            pending = bytearray(part)
+    if pending:
+        yield bytes(pending)
+
+
 async def stream_logs(
     pod_name: str,
     namespace: str,
     since: str | None = None,
     tail: int | None = None,
+    resume_after: datetime | None = None,
 ) -> AsyncIterator[LogLine]:
     """
     Async generator yielding LogLine objects from a single pod.
@@ -271,32 +312,44 @@ async def stream_logs(
     correctly. The timestamp is parsed and stripped back out of `content`,
     so displayed/matched text is identical to what --timestamps=false would
     have produced.
+
+    resume_after: pick up from this moment instead of applying since/tail.
+    Kubernetes rounds it down to the second, so some lines from just before
+    it come back too — see logorder.ResumePoint.
+
+    Raises LogStreamError if kubectl reports a failure.
     """
     args = ["kubectl", "logs", "-f", pod_name, "-n", namespace, "--timestamps=true"]
-    args += ["--since", _normalize_since(since)]
-    if tail is not None:
-        args += ["--tail", str(tail)]
+    if resume_after is not None:
+        moment = resume_after.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        args += ["--since-time", moment]
+    else:
+        args += ["--since", _normalize_since(since)]
+        if tail is not None:
+            args += ["--tail", str(tail)]
 
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
 
-    assert proc.stdout is not None
+    assert proc.stdout is not None and proc.stderr is not None
+    # Read alongside stdout, or a full stderr pipe would block kubectl.
+    stderr = asyncio.ensure_future(proc.stderr.read())
     try:
-        while True:
-            line_bytes = await proc.stdout.readline()
-            if not line_bytes:
-                break
-            raw = line_bytes.decode(errors="replace").rstrip("\n")
-            log_time, content = _split_timestamp(raw)
+        async for raw_bytes in _iter_lines(proc.stdout):
+            log_time, content = _split_timestamp(raw_bytes.decode(errors="replace"))
             yield LogLine(
                 pod_name=pod_name,
                 content=content,
                 log_timestamp=log_time,
             )
+        returncode = await proc.wait()
+        if returncode:
+            raise LogStreamError(_failure_reason(await stderr, returncode))
     finally:
+        stderr.cancel()
         try:
             proc.kill()
         except ProcessLookupError:
@@ -313,8 +366,11 @@ async def dump_logs(
     """
     Fetch a bounded set of log lines from a pod (no follow).
     Used in dump mode.
+
+    Raises LogStreamError if kubectl reports a failure; its `lines` holds
+    whatever was read first.
     """
-    args = ["kubectl", "logs", pod_name, "-n", namespace, "--timestamps=false"]
+    args = ["kubectl", "logs", pod_name, "-n", namespace, "--timestamps=true"]
     if since:
         args += ["--since", since]
     if tail is not None:
@@ -323,11 +379,20 @@ async def dump_logs(
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
-    stdout, _ = await proc.communicate()
-    lines = stdout.decode(errors="replace").splitlines()
-    return [LogLine(pod_name=pod_name, content=line) for line in lines if line]
+    stdout, stderr = await proc.communicate()
+    lines = []
+    for raw in stdout.split(b"\n"):
+        log_time, text = _split_timestamp(raw.decode(errors="replace"))
+        for content in text.splitlines():
+            if content:
+                lines.append(LogLine(
+                    pod_name=pod_name, content=content, log_timestamp=log_time))
+    returncode = await proc.wait()
+    if returncode:
+        raise LogStreamError(_failure_reason(stderr, returncode), lines)
+    return lines
 
 
 # ─── Pod restart actions ──────────────────────────────────────────────────────
